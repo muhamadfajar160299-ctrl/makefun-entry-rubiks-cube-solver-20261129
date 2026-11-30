@@ -6,14 +6,14 @@
 
 A fast, deterministic two-phase (Kociemba) Rubik's Cube solver, written from first principles for make.fun's [Build the best Rubik's Cube solver, 29 November 2026](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129) bounty ($175 in USDC).
 
-Practice score: **693,802 / 1,000,000** (10/10 cubes solved, avg 18.8 moves), vs the house baseline of 564,967.
+Practice score: **783,299 / 1,000,000** (10/10 cubes solved, avg 17.3 moves), vs the house baseline of 564,967.
 
 ## How it works
 
 - The cube is modelled as cubies (corner/edge permutation + orientation), derived from a 3D geometric model of the facelets.
 - Move tables and pruning tables (including a joint twist/flip table) are built at runtime — no shipped lookup tables.
-- Each scramble is solved under 3 symmetry axes (UD identity, RL, FB via conjugation on the cubie group) and the shortest solution wins.
-- Search is budgeted by a fixed node count (52M global), never by the wall clock, so two runs on the same set are byte-identical.
+- Each scramble is solved under 24 symmetry orientations (via conjugation on the cubie group) and the shortest solution wins; the inverse cube is solved too and inverted, and a deep-inverse retry pass targets the hardest cubes.
+- Search is budgeted by a fixed node count (74.6M global), never by the wall clock, so two runs on the same set are byte-identical.
 
 ## Usage
 

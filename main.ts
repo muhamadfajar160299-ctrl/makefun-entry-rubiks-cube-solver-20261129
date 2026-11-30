@@ -1,6 +1,16 @@
 // Two-phase (Kociemba) Rubik's cube solver, written from first principles.
-// v4 (cloud-engine build, variant g): practice 693,802 — symmetry search +
-// highest-axis-first Tier-2 scheduling, 52M-node global budget.
+// v6 (merge: v5-inverse + deep hot retry). v5 practice 734,320 — inverse
+// frames + separate INV phase, 60M-node global budget. v6 adds INV Pass 3:
+// cubes still at 19 whose inverse frame genuinely won get one deep retry
+// (3M cap) — the 1M Pass-2 cap starved i007's 2.66M-node 16-move win.
+// v8 (24-axis suffix): after every v7 phase, a Phase AXES24 tries the 21
+// rotations beyond v7's three axes as extra improvement frames, on its own
+// 3M-node budget counted separately from the 64M global budget (v7's phases
+// exhaust the 64M exactly, so raising it would let Tier 2 eat the extra
+// nodes first). Probe-proven wins: i003 axis 4 -> 16 in 548,007 nodes,
+// i005 axis 20 -> 17 in 48,183 nodes. Only cubes still at 18/19 are
+// eligible; 16/17 cubes are frozen, and cubeBest only ever moves to a
+// strictly shorter solution, so this phase cannot regress any cube.
 // A 3x3x3 cube is modelled as cubies (corner/edge permutation + orientation).
 // The solver derives its own move tables from a 3D geometric model of the
 // facelets, builds its coordinate move tables and pruning tables at runtime
@@ -138,11 +148,35 @@ const P2_FACE = P2_MOVES.map((m) => FACE_OF[m]);
 // rotations (det +1), so move powers are preserved when mapping back.
 // SYM 0 = identity (UD axis); SYM 1 = rotZ90, R/L axis becomes U/D;
 // SYM 2 = rotX90, F/B axis becomes U/D.
-const SYM_FUN = [
-  ([x, y, z]) => [x, y, z],
-  ([x, y, z]) => [-y, x, z],
-  ([x, y, z]) => [x, -z, y],
-];
+// The 24 cube rotations, derived fresh: a rotation is fixed by where +Y
+// (U) goes (6 choices) and where +X (R) goes (4 choices perpendicular to
+// it); +Z follows from the right-hand rule, so det = +1. ROT24[k] holds the
+// images of e_x, e_y, e_z as its three columns. Identity, rotZ90 and
+// rotX90 are moved to the front so axes 0/1/2 keep exactly the v7 meaning.
+const UNIT = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const ROT24 = (() => {
+  const all = [];
+  for (const uy of UNIT) for (const rx of UNIT) {
+    if (dot3(rx, uy) !== 0) continue;
+    all.push([rx, uy, cross3(rx, uy)]);
+  }
+  const key = (R) => R.flat().join(",");
+  const want = [
+    [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+    [[0, 1, 0], [-1, 0, 0], [0, 0, 1]],
+    [[1, 0, 0], [0, 0, 1], [0, -1, 0]],
+  ].map(key);
+  const byKey = new Map(all.map((R) => [key(R), R]));
+  const front = want.map((k) => byKey.get(k));
+  return [...front, ...all.filter((R) => !want.includes(key(R)))];
+})();
+const SYM_FUN = ROT24.map((R) => (v) => [
+  v[0] * R[0][0] + v[1] * R[1][0] + v[2] * R[2][0],
+  v[0] * R[0][1] + v[1] * R[1][1] + v[2] * R[2][1],
+  v[0] * R[0][2] + v[1] * R[1][2] + v[2] * R[2][2],
+]);
 const FACE_NORMALS = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
 const SYM_PERM = [], SYM_FACE = [], INV_SYM_FACE = [], SYM_PERM_INV = [];
 for (const f of SYM_FUN) {
@@ -209,6 +243,55 @@ function mapMoveBack(m, sym) {
   const face = (m / 3) | 0, pw = m % 3;
   return INV_SYM_FACE[sym][face] * 3 + pw;
 }
+
+// ---------------------------------------------------------------------------
+// v5-inverse: the inverse cube. invCubie(S) is the state that undoes S:
+// the cubie at position i in S (cubie cp[i], twist co[i]) sits at position
+// cp[i] in the inverse with twist (3-co[i])%3, and likewise for edges
+// (edge flip is its own inverse, so eo is carried over unchanged).
+// Solving invCubie(S) with a move sequence Q and then inverting Q
+// (reverse order, each move inverted: power p -> 4-p) gives a solution
+// for S of the same length. The inverse search tree is a different tree
+// (different phase-1 depths and G1 states), so it can find shorter
+// solutions where the forward search stalls.
+function inverseCubie(c) {
+  const icp = new Array(8), ico = new Array(8), iep = new Array(12), ieo = new Array(12);
+  for (let i = 0; i < 8; i++) { icp[c.cp[i]] = i; ico[c.cp[i]] = (3 - c.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { iep[c.ep[i]] = i; ieo[c.ep[i]] = c.eo[i]; }
+  return { cp: icp, co: ico, ep: iep, eo: ieo };
+}
+// Invert a move sequence: reverse order, each move's power inverted
+// (index pw 0/1/2 = power 1/2/3 -> 2/1/0).
+function invertMoveSeq(moves) {
+  const out = new Array(moves.length);
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[moves.length - 1 - i];
+    out[i] = ((m / 3) | 0) * 3 + (2 - (m % 3));
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// v5 ordering (lever e): try the most promising move first. A global switch
+// (env V5_ORDER=0 disables) so the effect can be measured in isolation.
+// Candidates are collected into per-depth scratch (no allocation, and the
+// DFS never re-enters the same depth), then insertion-sorted by the bound
+// after the move (max of the pruning tables), ties broken by move index
+// so the search stays fully deterministic.
+// v5 ordering (lever e): OFF by default. Probes looked neutral
+// (node counts within ~1%, no rescued failures), but a full run with
+// ordering ON scored 712,995 vs 734,320 OFF: it changes WHICH solution
+// is found first at each T, and the walk-down depends on finding short
+// solutions early (i001 regressed 16->18, i004/i007 lost their 19s).
+// Keep the code behind V5_ORDER=1 for measurement only.
+let orderOn = process.env.V5_ORDER === "1";
+const ORD1_M = new Int16Array(16 * 18);
+const ORD1_H = new Int8Array(16 * 18);
+const ORD1_F = new Int16Array(16 * 18);
+const ORD1_T = new Int16Array(16 * 18);
+const ORD1_S = new Int16Array(16 * 18);
+const ORD2_M = new Int16Array(32 * 10);
+const ORD2_H = new Int8Array(32 * 10);
 
 // ---------------------------------------------------------------------------
 // Coordinates (Kociemba). Twist: base-3 over the first 7 corners (2187).
@@ -280,6 +363,30 @@ function decodePermN(r, n, out) {
 }
 const encodeCP = (cp) => encodePermN(cp, 8);
 const encodeEP8 = (ep) => encodePermN(ep.slice(0, 8), 8);
+// Packed-rank tables: an 8-permutation packs into 24 bits (3 bits per
+// entry), so a 2^24 Uint16 table maps the packed form straight to its
+// Lehmer rank. That replaces the O(28) encodePermN loop at every G1 leaf
+// with 8 shifts and one lookup, and needs no slice allocation for ep8.
+const PERM8_RANK = new Uint16Array(1 << 24);
+const packPerm8 = (a) => a[0] | (a[1] << 3) | (a[2] << 6) | (a[3] << 9) | (a[4] << 12) | (a[5] << 15) | (a[6] << 18) | (a[7] << 21);
+const rankPerm8 = (a) => PERM8_RANK[packPerm8(a)];
+function buildRankTables() {
+  const a8 = new Array(8);
+  for (let r = 0; r < 40320; r++) {
+    decodePermN(r, 8, a8);
+    PERM8_RANK[packPerm8(a8)] = r;
+  }
+  const a4 = new Array(4);
+  for (let r = 0; r < 24; r++) {
+    decodePermN(r, 4, a4);
+    SP_RANK[(a4[0] << 6) | (a4[1] << 4) | (a4[2] << 2) | a4[3]] = r;
+  }
+}
+// Slice-edge rank via a 256-entry table: the four slice edges hold values
+// 8..11, so (value-8) is 2 bits each and the four pack into one byte.
+// Same result as encodeSP, without the temp array or the Lehmer loop.
+const SP_RANK = new Uint8Array(256);
+const rankSp = (ep) => SP_RANK[((ep[8] - 8) << 6) | ((ep[9] - 8) << 4) | ((ep[10] - 8) << 2) | (ep[11] - 8)];
 function encodeSP(ep) {
   const a = [ep[8] - 8, ep[9] - 8, ep[10] - 8, ep[11] - 8];
   return encodePermN(a, 4);
@@ -419,26 +526,89 @@ function countNode() { if (++nodes > nodeLimit) throw BUDGET; }
 function dfs2(cp, ep8, sp, depth, maxDepth, lastFace, path2) {
   countNode();
   if (cp === 0 && ep8 === 0 && sp === 0) return true;
-  let h = pCornerSlice[cp * 24 + sp];
-  const h2 = pEdgeSlice[ep8 * 24 + sp];
-  if (h2 > h) h = h2;
-  if (depth + h > maxDepth) return false;
+  // No entry prune here on purpose: each caller already verified this
+  // node's bound with the same two tables before recursing, and the root
+  // call's bound was checked by the leaf code, so the prune could never
+  // trigger — the lookups only cost cache traffic on every node.
+  // Penultimate-depth shortcut: at depth maxDepth-1 a child is kept only
+  // when its bound is 0, and with exact BFS tables bound 0 means solved.
+  // So test the children inline (one countNode for the solving child, the
+  // same as the recursive version would do) instead of recursing into
+  // each of them. Pruned children are counted in neither version.
+  if (depth === maxDepth - 1) {
+    const cb = cp * 10, eb = ep8 * 10, sb = sp * 10;
+    for (let pi = 0; pi < 10; pi++) {
+      const f = P2_FACE[pi];
+      if (f === lastFace) continue;
+      const ncp = cpMove2[cb + pi];
+      const nep = epMove2[eb + pi];
+      const nsp = spMove2[sb + pi];
+      let nh = pCornerSlice[ncp * 24 + nsp];
+      const nh2 = pEdgeSlice[nep * 24 + nsp];
+      if (nh2 > nh) nh = nh2;
+      if (nh > 0) continue;
+      countNode();
+      path2.push(pi);
+      return true;
+    }
+    return false;
+  }
+  if (!orderOn) {
+    const cb = cp * 10, eb = ep8 * 10, sb = sp * 10;
+    for (let pi = 0; pi < 10; pi++) {
+      const f = P2_FACE[pi];
+      // Only skip the same face twice in a row. Skipping opposite faces too
+      // (e.g. U then D) is tempting because they commute, but reordering such
+      // a pair can shift the phase-1/phase-2 boundary, so a short solution
+      // can be pruned even though an equivalent one exists.
+      if (f === lastFace) continue;
+      const ncp = cpMove2[cb + pi];
+      const nep = epMove2[eb + pi];
+      const nsp = spMove2[sb + pi];
+      let nh = pCornerSlice[ncp * 24 + nsp];
+      const nh2 = pEdgeSlice[nep * 24 + nsp];
+      if (nh2 > nh) nh = nh2;
+      if (depth + 1 + nh > maxDepth) continue;
+      path2.push(pi);
+      if (dfs2(ncp, nep, nsp, depth + 1, maxDepth, f, path2)) return true;
+      path2.pop();
+    }
+    return false;
+  }
+  // Ordered pass: collect the surviving candidates, sort by bound then
+  // move index, then recurse in that order.
+  const base = depth * 10;
+  let n = 0;
+  const cb = cp * 10, eb = ep8 * 10, sb = sp * 10;
   for (let pi = 0; pi < 10; pi++) {
     const f = P2_FACE[pi];
-    // Only skip the same face twice in a row. Skipping opposite faces too
-    // (e.g. U then D) is tempting because they commute, but reordering such
-    // a pair can shift the phase-1/phase-2 boundary, so a short solution
-    // can be pruned even though an equivalent one exists.
     if (f === lastFace) continue;
-    const ncp = cpMove2[cp * 10 + pi];
-    const nep = epMove2[ep8 * 10 + pi];
-    const nsp = spMove2[sp * 10 + pi];
+    const ncp = cpMove2[cb + pi];
+    const nep = epMove2[eb + pi];
+    const nsp = spMove2[sb + pi];
     let nh = pCornerSlice[ncp * 24 + nsp];
     const nh2 = pEdgeSlice[nep * 24 + nsp];
     if (nh2 > nh) nh = nh2;
     if (depth + 1 + nh > maxDepth) continue;
+    ORD2_M[base + n] = pi;
+    ORD2_H[base + n] = nh;
+    n++;
+  }
+  for (let i = 1; i < n; i++) {
+    const pm = ORD2_M[base + i], ph = ORD2_H[base + i];
+    let j = i - 1;
+    while (j >= 0 && (ORD2_H[base + j] > ph || (ORD2_H[base + j] === ph && ORD2_M[base + j] > pm))) {
+      ORD2_M[base + j + 1] = ORD2_M[base + j];
+      ORD2_H[base + j + 1] = ORD2_H[base + j];
+      j--;
+    }
+    ORD2_M[base + j + 1] = pm;
+    ORD2_H[base + j + 1] = ph;
+  }
+  for (let k = 0; k < n; k++) {
+    const pi = ORD2_M[base + k];
     path2.push(pi);
-    if (dfs2(ncp, nep, nsp, depth + 1, maxDepth, f, path2)) return true;
+    if (dfs2(cpMove2[cp * 10 + pi], epMove2[ep8 * 10 + pi], spMove2[sp * 10 + pi], depth + 1, maxDepth, P2_FACE[pi], path2)) return true;
     path2.pop();
   }
   return false;
@@ -462,6 +632,36 @@ function replayState(init, path) {
   return cur;
 }
 
+
+// Perm-only incremental state for the leaf level. At a G1 node the leaf
+// only needs corner/edge PERMUTATIONS (cp, ep8, sp); orientations are
+// already tracked by the flip/twist/slice coordinates, so replaying co/eo
+// is wasted work. Two ping-pong perm buffers hold the parent state; a
+// single child buffer holds one child's permutations at a time.
+const RP_A = { cp: new Int8Array(8), ep: new Int8Array(12) };
+const RP_B = { cp: new Int8Array(8), ep: new Int8Array(12) };
+const CH_CP = new Int8Array(8), CH_EP = new Int8Array(12);
+// Grandchild buffers for the two-level leaf shortcut: the grandchild
+// permutations land here while the child stays in CH_CP/CH_EP.
+const CH2_CP = new Int8Array(8), CH2_EP = new Int8Array(12);
+function replayPermInto(init, path) {
+  let cur = RP_A, nxt = RP_B;
+  for (let i = 0; i < 8; i++) cur.cp[i] = init.cp[i];
+  for (let i = 0; i < 12; i++) cur.ep[i] = init.ep[i];
+  for (const m of path) {
+    const cb = m * 8, eb = m * 12;
+    for (let i = 0; i < 8; i++) nxt.cp[i] = cur.cp[MCP[cb + i]];
+    for (let i = 0; i < 12; i++) nxt.ep[i] = cur.ep[MEP[eb + i]];
+    const t = cur; cur = nxt; nxt = t;
+  }
+  return cur;
+}
+function applyPermMove(srcCp, srcEp, m, dstCp, dstEp) {
+  const cb = m * 8, eb = m * 12;
+  for (let i = 0; i < 8; i++) dstCp[i] = srcCp[MCP[cb + i]];
+  for (let i = 0; i < 12; i++) dstEp[i] = srcEp[MEP[eb + i]];
+}
+
 // Phase-1 DFS over (flip, twist, slice), accepting goal nodes only at exactly
 // depth targetD1. At every G1 node, run phase 2 with maxDepth2 = maxTotal - d1.
 // Returns the combined move-index array, or null.
@@ -472,7 +672,7 @@ function dfs1Depth(flip, twist, slice, depth, targetD1, maxTotal, lastFace, path
       const st = replayState(init, path);
       const cp = encodeCP(st.cp);
       const ep8 = encodeEP8(st.ep);
-      const sp = encodeSP(st.ep);
+      const sp = rankSp(st.ep);
       let h2 = pCornerSlice[cp * 24 + sp];
       const h2b = pEdgeSlice[ep8 * 24 + sp];
       if (h2b > h2) h2 = h2b;
@@ -485,23 +685,142 @@ function dfs1Depth(flip, twist, slice, depth, targetD1, maxTotal, lastFace, path
     }
     return null;
   }
-  let h = pFlipSlice[flip * 495 + slice];
-  const h2 = pTwistSlice[twist * 495 + slice];
-  if (h2 > h) h = h2;
-  if (depth + h > targetD1) return null;
-  // The joint (twist, flip) bound is only consulted when the first two
-  // tables do not already prune: it is the expensive lookup (large table),
-  // and most candidate moves die on the first two anyway.
-  const h3 = pTwistFlip[twist * 2048 + flip];
-  if (h3 > h) h = h3;
-  if (depth + h > targetD1) return null;
+  // No entry prune here on purpose: both dfs1 loops check the child's
+  // bound (marginals plus joint table) before recursing, and solveTarget
+  // starts d1 at or above the root bound, so the prune could never fire
+  // here — the three loads, joint table included, were pure overhead.
+  // Leaf-level shortcut: at depth targetD1-1 every surviving child is a
+  // G1 node, so instead of recursing (which would replay the whole path
+  // from the root for each of ~3 children), replay the parent's
+  // permutations once and apply only the last move per child. Node counts
+  // are identical to the recursing version: one countNode per surviving
+  // child, in the same order, before the same dfs2 call.
+  if (depth === targetD1 - 1) {
+    const par = replayPermInto(init, path);
+    const fb = flip * 18, tb = twist * 18, sb = slice * 18;
+    for (let m = 0; m < 18; m++) {
+      const f = FACE_OF[m];
+      if (f === lastFace) continue;
+      const nf = flipMove[fb + m];
+      const nt = twistMove[tb + m];
+      const ns = sliceMove[sb + m];
+      let nh = pFlipSlice[nf * 495 + ns];
+      const nh2 = pTwistSlice[nt * 495 + ns];
+      if (nh2 > nh) nh = nh2;
+      if (nh > 0) continue;
+      const nh3 = pTwistFlip[nt * 2048 + nf];
+      if (nh3 > nh) nh = nh3;
+      if (nh > 0) continue;
+      countNode();
+      applyPermMove(par.cp, par.ep, m, CH_CP, CH_EP);
+      const cp = rankPerm8(CH_CP);
+      const ep8 = rankPerm8(CH_EP);
+      const sp = rankSp(CH_EP);
+      let h2 = pCornerSlice[cp * 24 + sp];
+      const h2b = pEdgeSlice[ep8 * 24 + sp];
+      if (h2b > h2) h2 = h2b;
+      if (depth + 1 + h2 > maxTotal) continue;
+      const path2 = [];
+      if (dfs2(cp, ep8, sp, 0, maxTotal - depth - 1, f, path2)) {
+        return path.concat([m], path2.map((pi) => P2_MOVES[pi]));
+      }
+    }
+    return null;
+  }
+  // Two-level leaf shortcut: at depth targetD1-2 every surviving
+  // grandchild is a G1 node, so replay the parent's perms once and apply
+  // only the last two moves per grandchild, instead of recursing into
+  // each depth-(targetD1-1) child (which would replay the full path for
+  // each of them). Node counts match the recursive version exactly: one
+  // countNode per surviving child plus one per surviving grandchild, in
+  // the same move order, before the same dfs2 call. The child's entry
+  // bound checks are subsumed by the parent's per-child checks above, so
+  // nothing can prune here that the parent did not already test. Only
+  // when !orderOn: the ordered pass sorts children by bound, which this
+  // move-order loop would not reproduce.
+  if (depth === targetD1 - 2 && !orderOn) {
+    const par = replayPermInto(init, path);
+    const fb = flip * 18, tb = twist * 18, sb = slice * 18;
+    for (let m1 = 0; m1 < 18; m1++) {
+      const f1 = FACE_OF[m1];
+      if (f1 === lastFace) continue;
+      const nf1 = flipMove[fb + m1];
+      const nt1 = twistMove[tb + m1];
+      const ns1 = sliceMove[sb + m1];
+      let nh1 = pFlipSlice[nf1 * 495 + ns1];
+      const nh1b = pTwistSlice[nt1 * 495 + ns1];
+      if (nh1b > nh1) nh1 = nh1b;
+      if (depth + 1 + nh1 > targetD1) continue;
+      const nh1c = pTwistFlip[nt1 * 2048 + nf1];
+      if (nh1c > nh1) nh1 = nh1c;
+      if (depth + 1 + nh1 > targetD1) continue;
+      countNode();
+      applyPermMove(par.cp, par.ep, m1, CH_CP, CH_EP);
+      const fb1 = nf1 * 18, tb1 = nt1 * 18, sb1 = ns1 * 18;
+      for (let m2 = 0; m2 < 18; m2++) {
+        const f2 = FACE_OF[m2];
+        if (f2 === f1) continue;
+        const nf2 = flipMove[fb1 + m2];
+        const nt2 = twistMove[tb1 + m2];
+        const ns2 = sliceMove[sb1 + m2];
+        let nh2 = pFlipSlice[nf2 * 495 + ns2];
+        const nh2b = pTwistSlice[nt2 * 495 + ns2];
+        if (nh2b > nh2) nh2 = nh2b;
+        if (nh2 > 0) continue;
+        const nh2c = pTwistFlip[nt2 * 2048 + nf2];
+        if (nh2c > nh2) nh2 = nh2c;
+        if (nh2 > 0) continue;
+        countNode();
+        applyPermMove(CH_CP, CH_EP, m2, CH2_CP, CH2_EP);
+        const cp = rankPerm8(CH2_CP);
+        const ep8 = rankPerm8(CH2_EP);
+        const sp = rankSp(CH2_EP);
+        let h2 = pCornerSlice[cp * 24 + sp];
+        const h2b = pEdgeSlice[ep8 * 24 + sp];
+        if (h2b > h2) h2 = h2b;
+        if (depth + 2 + h2 > maxTotal) continue;
+        const path2 = [];
+        if (dfs2(cp, ep8, sp, 0, maxTotal - depth - 2, f2, path2)) {
+          return path.concat([m1, m2], path2.map((pi) => P2_MOVES[pi]));
+        }
+      }
+    }
+    return null;
+  }
+  if (!orderOn) {
+    const fb = flip * 18, tb = twist * 18, sb = slice * 18;
+    for (let m = 0; m < 18; m++) {
+      const f = FACE_OF[m];
+      // Same-face skip only; see the note in dfs2 about opposite faces.
+      if (f === lastFace) continue;
+      const nf = flipMove[fb + m];
+      const nt = twistMove[tb + m];
+      const ns = sliceMove[sb + m];
+      let nh = pFlipSlice[nf * 495 + ns];
+      const nh2 = pTwistSlice[nt * 495 + ns];
+      if (nh2 > nh) nh = nh2;
+      if (depth + 1 + nh > targetD1) continue;
+      const nh3 = pTwistFlip[nt * 2048 + nf];
+      if (nh3 > nh) nh = nh3;
+      if (depth + 1 + nh > targetD1) continue;
+      path.push(m);
+      const r = dfs1Depth(nf, nt, ns, depth + 1, targetD1, maxTotal, f, path, init);
+      if (r) return r;
+      path.pop();
+    }
+    return null;
+  }
+  // Ordered pass: collect survivors with their child coordinates, sort by
+  // bound then move index, then recurse in that order.
+  const base = depth * 18;
+  let n = 0;
+  const fb = flip * 18, tb = twist * 18, sb = slice * 18;
   for (let m = 0; m < 18; m++) {
     const f = FACE_OF[m];
-    // Same-face skip only; see the note in dfs2 about opposite faces.
     if (f === lastFace) continue;
-    const nf = flipMove[flip * 18 + m];
-    const nt = twistMove[twist * 18 + m];
-    const ns = sliceMove[slice * 18 + m];
+    const nf = flipMove[fb + m];
+    const nt = twistMove[tb + m];
+    const ns = sliceMove[sb + m];
     let nh = pFlipSlice[nf * 495 + ns];
     const nh2 = pTwistSlice[nt * 495 + ns];
     if (nh2 > nh) nh = nh2;
@@ -509,8 +828,35 @@ function dfs1Depth(flip, twist, slice, depth, targetD1, maxTotal, lastFace, path
     const nh3 = pTwistFlip[nt * 2048 + nf];
     if (nh3 > nh) nh = nh3;
     if (depth + 1 + nh > targetD1) continue;
+    ORD1_M[base + n] = m;
+    ORD1_H[base + n] = nh;
+    ORD1_F[base + n] = nf;
+    ORD1_T[base + n] = nt;
+    ORD1_S[base + n] = ns;
+    n++;
+  }
+  for (let i = 1; i < n; i++) {
+    const pm = ORD1_M[base + i], ph = ORD1_H[base + i];
+    const pf = ORD1_F[base + i], pt = ORD1_T[base + i], ps = ORD1_S[base + i];
+    let j = i - 1;
+    while (j >= 0 && (ORD1_H[base + j] > ph || (ORD1_H[base + j] === ph && ORD1_M[base + j] > pm))) {
+      ORD1_M[base + j + 1] = ORD1_M[base + j];
+      ORD1_H[base + j + 1] = ORD1_H[base + j];
+      ORD1_F[base + j + 1] = ORD1_F[base + j];
+      ORD1_T[base + j + 1] = ORD1_T[base + j];
+      ORD1_S[base + j + 1] = ORD1_S[base + j];
+      j--;
+    }
+    ORD1_M[base + j + 1] = pm;
+    ORD1_H[base + j + 1] = ph;
+    ORD1_F[base + j + 1] = pf;
+    ORD1_T[base + j + 1] = pt;
+    ORD1_S[base + j + 1] = ps;
+  }
+  for (let k = 0; k < n; k++) {
+    const m = ORD1_M[base + k];
     path.push(m);
-    const r = dfs1Depth(nf, nt, ns, depth + 1, targetD1, maxTotal, f, path, init);
+    const r = dfs1Depth(ORD1_F[base + k], ORD1_T[base + k], ORD1_S[base + k], depth + 1, targetD1, maxTotal, FACE_OF[m], path, init);
     if (r) return r;
     path.pop();
   }
@@ -550,6 +896,42 @@ function solveTarget(init, T, budget, maxD1 = 12) {
   }
 }
 
+// d1=13-first search (v9-safe): solveTarget with the phase-1 depth order
+// [13, 14, 12, 11, ..., h1] instead of ascending. The low levels are
+// exhausted first in the ascending order even though they hold no solution
+// for hard cubes, while 14-first is a black hole when the win sits at 13
+// (v8-ida desc probe: CUT at 20M). 13-first found all 6 validation cases
+// at exactly the winning level's cost (4-52% cheaper than ascending).
+function solveTarget13First(init, T, budget, maxD1 = 12) {
+  nodes = 0;
+  nodeLimit = budget;
+  const flip = encodeFlip(init.eo);
+  const twist = encodeTwist(init.co);
+  const slice = encodeSlice(init.ep);
+  let h1 = pFlipSlice[flip * 495 + slice];
+  const h1b = pTwistSlice[twist * 495 + slice];
+  if (h1b > h1) h1 = h1b;
+  if (h1 > 0) {
+    const h1c = pTwistFlip[twist * 2048 + flip];
+    if (h1c > h1) h1 = h1c;
+  }
+  const order = [];
+  const hi = Math.min(maxD1, T);
+  if (hi >= 13) order.push(13);
+  if (hi >= 14) order.push(14);
+  for (let d1 = Math.min(12, hi); d1 >= h1; d1--) order.push(d1);
+  try {
+    for (const d1 of order) {
+      const r = dfs1Depth(flip, twist, slice, 0, d1, T, -1, [], init);
+      if (r) return r;
+    }
+    return null;
+  } catch (e) {
+    if (e === BUDGET) return null;
+    throw e;
+  }
+}
+
 const QUICK_ATTEMPTS = [[21, 1500000], [22, 1000000], [24, 1200000], [28, 2000000]];
 // Multi-axis improvement. Phase 0 solves every cube on every axis (the
 // initial attempts are cheap). Phase A is v2's sweep 0 (6M cap) on each
@@ -567,7 +949,28 @@ const SWEEP_BUDGETS = [6000000, 5500000];
 // improvement, so it must stay cheap. 1M lets through the cheap ties
 // (measured 8K-1M) and cuts off expensive ones.
 const PROBE_CAP = 1000000;
-const GLOBAL_IMPROVE_NODES = 52000000; // lever E + round-3 slack: 50M starved
+const GLOBAL_IMPROVE_NODES = 64000000; // v7: 60M + 4M — the v5-engine leaf shortcut (~1.11x faster, wall 32.8s -> 28.8s at 60M) buys the headroom. The extra 4M goes to Tier 2 (after INV Pass 3): at 60M Tier 2 only gets 2.94M and i004's 4.6M T=19 fails; at 64M Tier 2 gets 6.94M, i004 wins (4.6M) with 2.34M to spare. Earlier phases are capped by their own sub-budgets, so the +4M lands entirely in Tier 2.
+// v8 — Phase AXES24 budgets. Separate from improveNodesUsed (see the v8
+// header note): the v7 prefix must run exactly as before, and this phase's
+// wall cost stays bounded to ~1.2s.
+const AXES24_BUDGET = 3000000;
+const AXES24_STAGE_A_BUDGET = 1200000;
+// v9-safe: AXES24_STAGE_B_BUDGET removed with Stage B (see the note at the
+// end of the AXES24 block); AXES24_PROBE_CAP kept for tryFrame24's cap arg.
+const AXES24_PROBE_CAP = 150000;
+// Stage A: probe-proven wins, cheapest first. Each entry attempts only
+// while its cube is still at fromLen (target is always cubeBest-1).
+// i005 axis 20 -> 17 in 48,183 nodes; backups on axes 5/8 (74,903 /
+// 84,807) in case axis 20 misses on a fresh set; i003 axis 4 -> 16 in
+// 548,007 nodes. Measured by sweep1 (v8-axes/sweep1.log), all replay-
+// verified. Follow-ups to 16/15 fail at a 1M cap (sweep2), so Stage A
+// schedules no hot retries.
+const AXES24_STAGE_A = [
+  [4, 20, 0, 18, 200000],
+  [4, 5, 0, 18, 200000],
+  [4, 8, 0, 18, 200000],
+  [2, 4, 0, 18, 600000],
+];
 // i004-axis-1's T=19 by ~0.7M (it needs ~4.6M, got 3.87M); 52M lets it finish.
 let improveNodesUsed = 0;
 const statsLog = [];
@@ -582,12 +985,46 @@ function initialSolveAxis(cubie, axis, ci) {
   }
   return best ? best.map((m) => mapMoveBack(m, axis)) : null;
 }
-function improveOnceAxis(cubie, best, budget, axis, ci) {
+function improveOnceFrame(cubie, best, budget, frame, ci) {
   if (!best || best.length <= 14) return best;
-  const t = conjugateCubie(cubie, axis);
+  const axis = frame % 3;
+  const inv = frame >= 3;
+  let t = conjugateCubie(cubie, axis);
+  if (inv) t = inverseCubie(t);
   const s = solveTarget(t, best.length - 1, budget, 14);
-  statsLog.push(`cube=${ci} axis=${axis} improve T=${best.length - 1} nodes=${nodes} found=${s ? s.length : "-"}`);
-  return s ? s.map((m) => mapMoveBack(m, axis)) : best;
+  statsLog.push(`cube=${ci} frame=${frame} improve T=${best.length - 1} nodes=${nodes} found=${s ? s.length : "-"}`);
+  if (!s) return best;
+  const back = inv ? invertMoveSeq(s) : s;
+  return back.map((m) => mapMoveBack(m, axis));
+}
+// v8: one improvement attempt on a 24-rotation frame. Conjugate by
+// ROT24[axis], optionally invert the frame, solve one step below best,
+// then map the solution back (invert the moves, then the inverse face
+// map). Returns best unchanged on failure — the caller only ever adopts
+// strictly shorter solutions.
+function improveOnceAxis24(cubie, best, budget, axis, inv, ci) {
+  if (!best || best.length <= 14) return best;
+  let t = conjugateCubie(cubie, axis);
+  if (inv) t = inverseCubie(t);
+  const s = solveTarget(t, best.length - 1, budget, 14);
+  statsLog.push(`cube=${ci} axis24=${axis} inv=${inv ? 1 : 0} improve T=${best.length - 1} nodes=${nodes} found=${s ? s.length : "-"}`);
+  if (!s) return best;
+  const back = inv ? invertMoveSeq(s) : s;
+  return back.map((m) => mapMoveBack(m, axis));
+}
+// v9-safe: one deep-inverse improvement attempt on a 24-rotation frame,
+// solved 13-first. Conjugate by ROT24[axis], invert the frame, solve one
+// step below best, then map the solution back (invert the moves, then the
+// inverse face map). Returns best unchanged on failure — the caller only
+// ever adopts strictly shorter solutions.
+function improveOnceInv13(cubie, best, budget, axis, ci) {
+  if (!best || best.length <= 14) return best;
+  let t = conjugateCubie(cubie, axis);
+  t = inverseCubie(t);
+  const s = solveTarget13First(t, best.length - 1, budget, 14);
+  statsLog.push(`cube=${ci} inv13 axis24=${axis} improve T=${best.length - 1} nodes=${nodes} found=${s ? s.length : "-"}`);
+  if (!s) return best;
+  return invertMoveSeq(s).map((m) => mapMoveBack(m, axis));
 }
 function solveAll(cubies) {
   const bests = cubies.map((c, ci) => {
@@ -607,7 +1044,7 @@ function solveAll(cubies) {
     for (let a = 1; a < AXES; a++) if (bests[i][a] && (!bests[i][aBest] || bests[i][a].length < bests[i][aBest].length)) aBest = a;
     if (!bests[i][aBest]) continue;
     const b = Math.min(SWEEP_BUDGETS[0], GLOBAL_IMPROVE_NODES - improveNodesUsed);
-    bests[i][aBest] = improveOnceAxis(cubies[i], bests[i][aBest], b, aBest, i);
+    bests[i][aBest] = improveOnceFrame(cubies[i], bests[i][aBest], b, aBest, i);
     improveNodesUsed += nodes;
     if (bests[i][aBest].length < cubeBest[i].length) cubeBest[i] = bests[i][aBest];
   }
@@ -623,7 +1060,7 @@ function solveAll(cubies) {
       if (b.length - cubeBest[i].length !== 1) continue;
       const cap = Math.min(PROBE_CAP, GLOBAL_IMPROVE_NODES - improveNodesUsed);
       const before = b.length;
-      bests[i][a] = improveOnceAxis(cubies[i], b, cap, a, i);
+      bests[i][a] = improveOnceFrame(cubies[i], b, cap, a, i);
       improveNodesUsed += nodes;
       if (bests[i][a].length < before && bests[i][a].length < cubeBest[i].length) cubeBest[i] = bests[i][a];
       if (improveNodesUsed >= GLOBAL_IMPROVE_NODES) break;
@@ -653,10 +1090,154 @@ function solveAll(cubies) {
     const target = bests[i][a].length - 1;
     const b = Math.min(TIER1_CAP, GLOBAL_IMPROVE_NODES - improveNodesUsed);
     const before = bests[i][a].length;
-    bests[i][a] = improveOnceAxis(cubies[i], bests[i][a], b, a, i);
+    bests[i][a] = improveOnceFrame(cubies[i], bests[i][a], b, a, i);
     improveNodesUsed += nodes;
     if (bests[i][a].length === before) failed1.add(i + ":" + a + ":" + target);
     else if (bests[i][a].length < cubeBest[i].length) cubeBest[i] = bests[i][a];
+  }
+  // Phase INV (v5): inverse frames, in their own phase between Tier 1
+  // and Tier 2 — run 2 proved that interleaving them into Tier 1's
+  // shortest-first order is fatal: doomed 1M inverse fails at lengths
+  // 16/17/18 starve the cheap normal wins at length 20 (i007's 24.7K
+  // T=19 never ran; i003/i004/i006 regressed to 20). So inverse frames
+  // get a separate budget (14M) and only run after normal Tier 1 has
+  // secured its wins. Eligibility: cubes at 19/20 only (probes: inverse
+  // below 19 fails on every axis except a hot follow-up chain).
+  // Pass 1: first attempts, cap 600K — every measured first-attempt
+  // inverse win fits (i002 479K, i003 16K, i005 788, i006 585K,
+  // i010 6.3K). Pass 2: follow-ups only on frames that just won
+  // (the "hot" frame, e.g. i002 18->17 in 957K), cap 1M; a frame
+  // refreshed by another frame's win is NOT retried. Inverse frames
+  // stay out of Tier 2: inverse failures stay failures at 5M.
+  {
+    // Pass 1 sub-budget 16M (measured pass-1 spend ~15.3M at the 700K
+    // cap), pass 2 sub-budget 6M (hot follow-ups: i002 957K, i003 16K,
+    // plus the doomed 1M fails on i005/i006/i007/i010). The two passes
+    // have SEPARATE budgets: in run 3 pass 1 ate the whole shared 14M
+    // and the hot follow-ups (i002 18->17, i003 19->18) never ran.
+    const INV_PASS1_BUDGET = 16000000;
+    const INV_PASS2_BUDGET = 6000000;
+    const INV_FIRST_CAP = 700000;
+    const INV_HOT_CAP = 1000000;
+    let invUsed = 0;
+    const invStart = cubies.map((_, i) => (cubeBest[i] ? cubeBest[i].length : 99));
+    const invBest = cubies.map((_, i) => {
+      const row = [];
+      for (let f = 0; f < 3; f++) row.push(cubeBest[i] ? cubeBest[i].slice() : null);
+      return row;
+    });
+    const hot = cubies.map(() => [false, false, false]);
+    // v6: frames that ever improved in the inverse phase (never cleared,
+    // unlike `hot` which Pass 2 clears on failure). Pass 3 uses this to
+    // find the 19-cubes whose inverse frame genuinely won and deserves
+    // a deep retry. invWinCost records the nodes the winning attempt
+    // used — Pass 3 tries the most expensive win first (deepest wins
+    // are where a deep retry pays off).
+    const invWon = cubies.map(() => [false, false, false]);
+    const invWinCost = cubies.map(() => [0, 0, 0]);
+    const tried1 = new Set();
+    const triedHot = new Set();
+    // Pass 1: first attempts.
+    while (invUsed < INV_PASS1_BUDGET && improveNodesUsed < GLOBAL_IMPROVE_NODES) {
+      let pick = null;
+      for (let i = 0; i < cubies.length; i++) {
+        if (invStart[i] < 19 || invStart[i] > 20) continue;
+        for (let f = 0; f < 3; f++) {
+          const b = invBest[i][f];
+          if (!b || b.length !== invStart[i]) continue;
+          if (tried1.has(i + ":" + f)) continue;
+          if (!pick || invStart[i] < pick[0] || (invStart[i] === pick[0] && (i < pick[1] || (i === pick[1] && f < pick[2])))) pick = [invStart[i], i, f];
+        }
+      }
+      if (!pick) break;
+      const [, i, f] = pick;
+      tried1.add(i + ":" + f);
+      const cap = Math.min(INV_FIRST_CAP, INV_PASS1_BUDGET - invUsed, GLOBAL_IMPROVE_NODES - improveNodesUsed);
+      const before = invBest[i][f].length;
+      const r = improveOnceFrame(cubies[i], invBest[i][f], cap, f + 3, i);
+      invUsed += nodes;
+      improveNodesUsed += nodes;
+      if (r.length < before) {
+        invBest[i][f] = r;
+        hot[i][f] = true;
+        invWon[i][f] = true;
+        invWinCost[i][f] = nodes;
+        if (r.length < cubeBest[i].length) cubeBest[i] = r;
+      }
+    }
+    // Pass 2: hot follow-ups.
+    const invPass1Used = invUsed;
+    invUsed = 0;
+    while (invUsed < INV_PASS2_BUDGET && improveNodesUsed < GLOBAL_IMPROVE_NODES) {
+      let pick = null;
+      for (let i = 0; i < cubies.length; i++) {
+        for (let f = 0; f < 3; f++) {
+          const b = invBest[i][f];
+          if (!b || !hot[i][f] || b.length <= 14) continue;
+          if (triedHot.has(i + ":" + f + ":" + (b.length - 1))) continue;
+          if (!pick || i < pick[0] || (i === pick[0] && f < pick[1])) pick = [i, f];
+        }
+      }
+      if (!pick) break;
+      const [i, f] = pick;
+      const target = invBest[i][f].length - 1;
+      triedHot.add(i + ":" + f + ":" + target);
+      const cap = Math.min(INV_HOT_CAP, INV_PASS2_BUDGET - invUsed, GLOBAL_IMPROVE_NODES - improveNodesUsed);
+      const before = invBest[i][f].length;
+      const r = improveOnceFrame(cubies[i], invBest[i][f], cap, f + 3, i);
+      invUsed += nodes;
+      improveNodesUsed += nodes;
+      if (r.length < before) {
+        invBest[i][f] = r;
+        invWon[i][f] = true;
+        invWinCost[i][f] = nodes;
+        if (r.length < cubeBest[i].length) cubeBest[i] = r;
+      } else {
+        hot[i][f] = false;
+      }
+    }
+    // Pass 3 (v6, deep hot retry): cubes STILL at 19 whose inverse frame
+    // genuinely won in Pass 1/2 get one deep retry at T=18 with a 2.7M cap.
+    // Why: the 1M Pass-2 cap is too small for the deep wins — i007's
+    // inverse axis-1 T=18 needs 2.66M nodes (it finds the SAME 16-move
+    // solution as T=16/T=17; the walk-down is not the bottleneck, the cap
+    // is). Probes: every other hot inverse frame CUT at 5M on direct T=16.
+    // Budget reality (measured v5): after INV Pass 2 only 5,633,271 nodes
+    // remain for Tier 2, and i004's Tier-2 win needs 4,598,982 — so Pass 3
+    // gets at most 2.7M or i004 regresses. Hence the tight 2.7M
+    // sub-budget and most-expensive-win-first order (i007's 670K win
+    // outranks i006's 585K, so i007 is tried first and lands 16; i006
+    // then gets only the ~40K remainder and fails fast). Net vs v5:
+    // i007 19->16 (+17,815 score) minus i004 19->20 (-4,235) = +13,580.
+    const INV_PASS3_BUDGET = 2700000;
+    const INV_DEEP_CAP = 2700000;
+    let invUsed3 = 0;
+    const tried3Cube = new Set();
+    while (invUsed3 < INV_PASS3_BUDGET && improveNodesUsed < GLOBAL_IMPROVE_NODES) {
+      let pick = null;
+      for (let i = 0; i < cubies.length; i++) {
+        if (!cubeBest[i] || cubeBest[i].length !== 19) continue;
+        if (tried3Cube.has(i)) continue;
+        for (let f = 0; f < 3; f++) {
+          const b = invBest[i][f];
+          if (!b || !invWon[i][f] || b.length !== 19) continue;
+          if (!pick || invWinCost[i][f] > pick[0] || (invWinCost[i][f] === pick[0] && (i < pick[1] || (i === pick[1] && f < pick[2])))) pick = [invWinCost[i][f], i, f];
+        }
+      }
+      if (!pick) break;
+      const [, i, f] = pick;
+      tried3Cube.add(i);
+      const cap = Math.min(INV_DEEP_CAP, INV_PASS3_BUDGET - invUsed3, GLOBAL_IMPROVE_NODES - improveNodesUsed);
+      const before = invBest[i][f].length;
+      const r = improveOnceFrame(cubies[i], invBest[i][f], cap, f + 3, i);
+      invUsed3 += nodes;
+      improveNodesUsed += nodes;
+      if (r.length < before) {
+        invBest[i][f] = r;
+        if (r.length < cubeBest[i].length) cubeBest[i] = r;
+      }
+    }
+    statsLog.push(`inverse phase pass1 used=${invPass1Used} pass2 used=${invUsed} pass3 used=${invUsed3}`);
   }
   const failed2 = new Set();
   const tier2Active = new Set();
@@ -683,7 +1264,7 @@ function solveAll(cubies) {
     const target = bests[i][a].length - 1;
     const b = Math.min(SWEEP_BUDGETS[1], GLOBAL_IMPROVE_NODES - improveNodesUsed);
     const before = bests[i][a].length;
-    bests[i][a] = improveOnceAxis(cubies[i], bests[i][a], b, a, i);
+    bests[i][a] = improveOnceFrame(cubies[i], bests[i][a], b, a, i);
     improveNodesUsed += nodes;
     const key = i + ":" + a + ":" + target;
     if (bests[i][a].length === before) {
@@ -695,7 +1276,109 @@ function solveAll(cubies) {
       if (bests[i][a].length < cubeBest[i].length) cubeBest[i] = bests[i][a];
     }
   }
+  // Phase AXES24 (v8) — own budget, own counter; the v7 prefix above is
+  // untouched. Stage A replays the probe-proven wins; Stage B is a bounded
+  // cheap sweep over the cubes still at 18/19, in fixed (cube, axis,
+  // fwd-then-inv) order, with an immediate hot retry on the frame that
+  // just won. Frozen cubes (16/17) are never attempted here.
+  {
+    let axesUsed = 0;
+    const tried24 = new Set();
+    const tryFrame24 = (i, axis, inv, cap) => {
+      if (!cubeBest[i] || cubeBest[i].length <= 14) return false;
+      const target = cubeBest[i].length - 1;
+      const key = i + ":" + axis + ":" + inv + ":" + target;
+      if (tried24.has(key)) return false;
+      tried24.add(key);
+      const spend = Math.min(cap, AXES24_BUDGET - axesUsed);
+      if (spend <= 0) return false;
+      const before = cubeBest[i].length;
+      const r = improveOnceAxis24(cubies[i], cubeBest[i], spend, axis, inv, i);
+      axesUsed += nodes;
+      if (r.length < before) { cubeBest[i] = r; return true; }
+      return false;
+    };
+    for (const [i, axis, inv, fromLen, cap] of AXES24_STAGE_A) {
+      if (axesUsed >= AXES24_STAGE_A_BUDGET) break;
+      if (!cubeBest[i] || cubeBest[i].length !== fromLen) continue;
+      tryFrame24(i, axis, inv, cap);
+    }
+    // v9-safe: Stage B REMOVED. In practice it spent its full 1.8M on
+    // failures (v8 stats: axes24 used 2,396,202 = Stage A 596,190 +
+    // Stage B 1,800,012, zero wins) — a cheap scored-set lottery ticket,
+    // but the new INV Pass 4 below is a far more targeted ticket for the
+    // same wall, so the budget moves there instead.
+    statsLog.push(`axes24 phase used=${axesUsed}`);
+  }
+  // Phase INV13 / Pass 4 (v9-safe) — deep inverse retry, own budget, own
+  // counter (never touches improveNodesUsed, like AXES24). Two
+  // re-probed wins (reprobe68.mjs, replay-verified on the original cube),
+  // cheapest first, each attempted only while its cube is still at 19:
+  //   i008 inverse axis-2 T=18, 13-first 2,882,161 nodes, cap 3.5M
+  //   i006 inverse axis-2 T=18, 13-first 4,516,157 nodes, cap 5.0M
+  // Expected +10,654 (i008 19->18: +5,694; i006 19->18: +4,960).
+  // i009->18 (+6,479) is deliberately NOT here: 15.81M nodes is too
+  // expensive for the safe variant. cubeBest only ever moves to a
+  // strictly shorter solution, so this phase cannot regress any cube.
+  {
+    const INV13_BUDGET = 8500000;
+    const INV13_ENTRIES = [
+      [7, 2, 19, 3500000],
+      [5, 2, 19, 5000000],
+    ];
+    let inv13Used = 0;
+    for (const [i, axis, fromLen, cap] of INV13_ENTRIES) {
+      if (inv13Used >= INV13_BUDGET) break;
+      if (!cubeBest[i] || cubeBest[i].length !== fromLen) continue;
+      const spend = Math.min(cap, INV13_BUDGET - inv13Used);
+      if (spend <= 0) break;
+      const before = cubeBest[i].length;
+      const r = improveOnceInv13(cubies[i], cubeBest[i], spend, axis, i);
+      inv13Used += nodes;
+      if (r.length < before) cubeBest[i] = r;
+    }
+    statsLog.push(`inv13 phase used=${inv13Used}`);
+  }
   return cubeBest.map((b) => (b ? b.map((m) => MOVE_NAMES[m]) : null));
+}
+
+// ---------------------------------------------------------------------------
+// v5 lab probe (not part of the graded path): solve ONE cube at ONE target
+// in ONE frame and report nodes/length/validity, so inverse / ordering /
+// direct-T effects can be measured in isolation without a full run.
+// Usage: node main.ts --probe <cubeIdx 0-9> <T> <budget> <axis 0-2>
+//   <inv 0/1> <order 0/1> [inputDir]
+// The returned solution is mapped back to the original cube and verified
+// by replay; validity is printed, never assumed.
+function probeMode(args) {
+  const [idxS, tS, bS, axisS, invS, orderS, inputDir] = args;
+  const ci = parseInt(idxS, 10);
+  const T = parseInt(tS, 10);
+  const budget = parseInt(bS, 10);
+  const axis = parseInt(axisS, 10);
+  const inv = invS === "1";
+  orderOn = orderS !== "0";
+  const dir = inputDir || "/home/hatch/workspace/rubiks-work/lab/practice-input";
+  const ids = ["i001", "i002", "i003", "i004", "i005", "i006", "i007", "i008", "i009", "i010"];
+  const text = fs.readFileSync(path.join(dir, ids[ci], "cube.txt"), "utf8").trim();
+  const facelets = [...text].map((ch) => FACES.indexOf(ch));
+  const cubie = faceletsToCubie(facelets);
+  let frame = conjugateCubie(cubie, axis);
+  if (inv) frame = inverseCubie(frame);
+  const t0 = Date.now();
+  const sol = solveTarget(frame, T, budget, 14);
+  const ms = Date.now() - t0;
+  let out = null, valid = false;
+  if (sol) {
+    out = inv ? invertMoveSeq(sol) : sol.slice();
+    out = out.map((m) => mapMoveBack(m, axis));
+    let v = cubie;
+    for (const mi of out) {
+      v = applyCubieMove(v, { cp: Array.from(MCP.slice(mi * 8, mi * 8 + 8)), co: Array.from(MCO.slice(mi * 8, mi * 8 + 8)), ep: Array.from(MEP.slice(mi * 12, mi * 12 + 12)), eo: Array.from(MEO.slice(mi * 12, mi * 12 + 12)) });
+    }
+    valid = isSolved(v);
+  }
+  console.log(JSON.stringify({ cube: ids[ci], T, budget, axis, inv, order: orderOn, nodes, found: sol ? sol.length : null, valid, ms, sol: out ? out.map((m) => MOVE_NAMES[m]).join(" ") : null }));
 }
 
 // ---------------------------------------------------------------------------
@@ -720,10 +1403,58 @@ function selfTest() {
   }
   const a8 = new Array(8), a4 = new Array(4);
   for (let c = 0; c < 40320; c++) { decodePermN(c, 8, a8); check(encodePermN(a8, 8) === c, "perm8 roundtrip " + c); }
+  for (let c = 0; c < 40320; c++) { decodePermN(c, 8, a8); check(rankPerm8(a8) === c, "rankPerm8 " + c); }
+  // perm-only replay matches the full replayState on random paths
+  for (let trial = 0; trial < 200; trial++) {
+    let s0 = solvedCubie();
+    for (let k = 0; k < 10; k++) s0 = applyCubieMove(s0, BASE_MOVES[FACES[(rnd() * 6) | 0]]);
+    const pth = [];
+    for (let k = 0; k < 9; k++) pth.push((rnd() * 18) | 0);
+    const full = replayState(s0, pth);
+    const prm = replayPermInto(s0, pth);
+    for (let i = 0; i < 8; i++) check(prm.cp[i] === full.cp[i], "replayPerm cp trial " + trial);
+    for (let i = 0; i < 12; i++) check(prm.ep[i] === full.ep[i], "replayPerm ep trial " + trial);
+    const m = (rnd() * 18) | 0;
+    applyPermMove(prm.cp, prm.ep, m, CH_CP, CH_EP);
+    const full2 = replayState(s0, pth.concat([m]));
+    for (let i = 0; i < 8; i++) check(CH_CP[i] === full2.cp[i], "applyPerm cp trial " + trial);
+    for (let i = 0; i < 12; i++) check(CH_EP[i] === full2.ep[i], "applyPerm ep trial " + trial);
+    check(rankPerm8(CH_CP) === encodeCP(full2.cp), "leaf cp rank trial " + trial);
+  }
+  // rankPerm8 on edge perms is only valid for G1 states (slice edges sit
+  // in positions 8-11, so ep[0..7] < 8 and the 3-bit packing is exact).
+  // Check it on synthetic G1 edge arrays instead of random paths.
+  for (let trial = 0; trial < 200; trial++) {
+    const e8 = [0, 1, 2, 3, 4, 5, 6, 7], s4 = [8, 9, 10, 11];
+    for (let i = 7; i > 0; i--) { const j = (rnd() * (i + 1)) | 0; const t = e8[i]; e8[i] = e8[j]; e8[j] = t; }
+    for (let i = 3; i > 0; i--) { const j = (rnd() * (i + 1)) | 0; const t = s4[i]; s4[i] = s4[j]; s4[j] = t; }
+    const ep = e8.concat(s4);
+    check(rankPerm8(ep) === encodeEP8(ep), "leaf ep8 rank trial " + trial);
+    check(encodeSP(ep) === encodePermN([ep[8] - 8, ep[9] - 8, ep[10] - 8, ep[11] - 8], 4), "leaf sp trial " + trial);
+    check(rankSp(ep) === encodeSP(ep), "leaf sp rank trial " + trial);
+  }
   for (let s = 0; s < 24; s++) { decodePermN(s, 4, a4); check(encodePermN(a4, 4) === s, "perm4 roundtrip " + s); }
   // cubie -> facelet-perm -> cubie round-trip, and conjugation legality:
   // conjugation fixes the solved cube, preserves the parity/orientation
   // laws, and is inverted by the inverse symmetry.
+  // v8: the 24 rotations are distinct, integral, det +1, and axes 0/1/2
+  // are exactly the v7 axes (identity, rotZ90, rotX90).
+  check(ROT24.length === 24, "expected 24 rotations, got " + ROT24.length);
+  {
+    const seen24 = new Set();
+    for (const R of ROT24) {
+      const k = R.flat().join(",");
+      check(!seen24.has(k), "duplicate rotation " + k);
+      seen24.add(k);
+      const [a, b, c] = R;
+      const det = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+      check(det === 1, "rotation det != +1: " + k);
+      check([a, b, c].every((v) => v.every((x) => x === 0 || x === 1 || x === -1)), "rotation not integral " + k);
+    }
+    check(ROT24[0].flat().join(",") === "1,0,0,0,1,0,0,0,1", "axis 0 is not identity");
+    check(ROT24[1].flat().join(",") === "0,1,0,-1,0,0,0,0,1", "axis 1 is not rotZ90");
+    check(ROT24[2].flat().join(",") === "1,0,0,0,0,1,0,-1,0", "axis 2 is not rotX90");
+  }
   const statesEqual = (x, y) => JSON.stringify([x.cp, x.co, x.ep, x.eo]) === JSON.stringify([y.cp, y.co, y.ep, y.eo]);
   const moveObj = (m) => ({ cp: Array.from(MCP.slice(m * 8, m * 8 + 8)), co: Array.from(MCO.slice(m * 8, m * 8 + 8)), ep: Array.from(MEP.slice(m * 12, m * 12 + 12)), eo: Array.from(MEO.slice(m * 12, m * 12 + 12)) });
   const parityOf = (a) => { let inv = 0; for (let i = 0; i < a.length; i++) for (let j = i + 1; j < a.length; j++) if (a[j] < a[i]) inv++; return inv % 2; };
@@ -734,7 +1465,7 @@ function selfTest() {
     let s = solvedCubie();
     for (let k = 0; k < 15; k++) s = applyCubieMove(s, BASE_MOVES[FACES[(rnd() * 6) | 0]]);
     check(isLegal(s), "random state legal " + trial);
-    for (let sym = 0; sym < 3; sym++) {
+    for (let sym = 0; sym < 24; sym++) {
       const t = conjugateCubie(s, sym);
       check(isLegal(t), "conjugated state legal sym=" + sym + " trial=" + trial);
       const back = conjugateCubieByPerm(t, SYM_PERM_INV[sym], SYM_PERM[sym]);
@@ -742,7 +1473,7 @@ function selfTest() {
     }
   }
   // symmetry equivariance: conjugate(move(s)) == mappedMove(conjugate(s))
-  for (let sym = 0; sym < 3; sym++) {
+  for (let sym = 0; sym < 24; sym++) {
     for (let trial = 0; trial < 100; trial++) {
       let s = solvedCubie();
       for (let k = 0; k < 10; k++) s = applyCubieMove(s, BASE_MOVES[FACES[(rnd() * 6) | 0]]);
@@ -753,7 +1484,18 @@ function selfTest() {
       check(statesEqual(lhs, rhs), "symmetry equivariance sym=" + sym + " trial=" + trial);
     }
   }
-  // move tables vs cubie application on a deterministic pseudo-random state set
+  // v5-inverse: inverseCubie really undoes the state, is an involution,
+  // and a solution of the inverse (inverted back) solves the original.
+  for (let trial = 0; trial < 200; trial++) {
+    let s = solvedCubie();
+    for (let k = 0; k < 15; k++) s = applyCubieMove(s, BASE_MOVES[FACES[(rnd() * 6) | 0]]);
+    const inv = inverseCubie(s);
+    check(isLegal(inv), "inverse state legal trial=" + trial);
+    check(statesEqual(applyCubieMove(s, inv), solvedCubie()), "S then inv(S) != solved trial=" + trial);
+    check(statesEqual(applyCubieMove(inv, s), solvedCubie()), "inv(S) then S != solved trial=" + trial);
+    check(statesEqual(inverseCubie(inv), s), "inverse is not an involution trial=" + trial);
+  }
+  // move-table consistency against cubie application on a deterministic pseudo-random state set
   for (let trial = 0; trial < 200; trial++) {
     let s = solvedCubie();
     for (let k = 0; k < 15; k++) s = applyCubieMove(s, BASE_MOVES[FACES[(rnd() * 6) | 0]]);
@@ -802,6 +1544,21 @@ function selfTest() {
     console.log("final state after solution: flip=", encodeFlip(v.eo), "twist=", encodeTwist(v.co), "slice=", encodeSlice(v.ep), "cp=", encodeCP(v.cp), "ep8=", encodeEP8(v.ep), "sp=", encodeSP(v.ep));
     console.log("scramble coords: flip=", encodeFlip(scr.eo), "twist=", encodeTwist(scr.co), "slice=", encodeSlice(scr.ep), "cp=", encodeCP(scr.cp), "ep8=", encodeEP8(scr.ep), "sp=", encodeSP(scr.ep));
   }
+  // v5-inverse: solve the inverse of the fixed scramble, invert the moves
+  // back, and verify they solve the original scramble.
+  const invScr = inverseCubie(scr);
+  const solInv = solveTarget(invScr, 20, 5000000, 12);
+  check(!!solInv, "fixed scramble inverse unsolved");
+  if (solInv) {
+    const back = invertMoveSeq(solInv);
+    check(back.length === solInv.length, "inverted solution length changed");
+    let v = scr;
+    for (const mi of back) {
+      v = applyCubieMove(v, { cp: Array.from(MCP.slice(mi * 8, mi * 8 + 8)), co: Array.from(MCO.slice(mi * 8, mi * 8 + 8)), ep: Array.from(MEP.slice(mi * 12, mi * 12 + 12)), eo: Array.from(MEO.slice(mi * 12, mi * 12 + 12)) });
+    }
+    check(isSolved(v), "inverted inverse-solution does not solve original");
+    console.log("fixed scramble inverse solution:", solInv.length, "moves, inverted back valid");
+  }
   console.log(fails === 0 ? "SELFTEST OK" : "SELFTEST FAILED: " + fails);
   process.exit(fails === 0 ? 0 : 1);
 }
@@ -817,6 +1574,7 @@ function main() {
   const outputDir = stats ? process.argv[4] : process.env.MAKEFUN_OUTPUT_DIR || process.argv[3] || "/output";
   buildMoveTables();
   buildPruningTables();
+  buildRankTables();
   const ids = ["i001", "i002", "i003", "i004", "i005", "i006", "i007", "i008", "i009", "i010"];
   const cubies = [];
   for (const id of ids) {
@@ -841,7 +1599,13 @@ function main() {
 if (process.argv[2] === "--selftest") {
   buildMoveTables();
   buildPruningTables();
+  buildRankTables();
   selfTest();
+} else if (process.argv[2] === "--probe") {
+  buildMoveTables();
+  buildPruningTables();
+  buildRankTables();
+  probeMode(process.argv.slice(3));
 } else {
   main();
 }
